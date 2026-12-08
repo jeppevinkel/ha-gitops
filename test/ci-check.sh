@@ -33,6 +33,7 @@ EOF
 '
 
 ci() { # mirror of .github/workflows/check-config.yaml
+  # (sed: don't let the expected failures below show up as GitHub annotations)
   docker run --rm -v "$VOL:/config" --entrypoint sh "$HA" -c '
     set -e
     python /config/.github/scripts/stub_secrets.py > /config/secrets.yaml
@@ -41,7 +42,8 @@ ci() { # mirror of .github/workflows/check-config.yaml
     cat /tmp/out
     if grep -q "^ERROR:" /tmp/out; then echo "::error::Errors logged during config check"; exit 1; fi
     exit $rc
-  '
+  ' 2>&1 | sed "s/::error::/[error] /"
+  return "${PIPESTATUS[0]}"
 }
 edit() { docker run --rm -v "$VOL:/config" --entrypoint sh "$IMG" -c "$1"; }
 
