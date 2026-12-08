@@ -1,0 +1,11 @@
+# A device trigger: the device registry isn't available in CI, so this only
+# produces a notice.
+- id: remote
+  alias: Remote
+  triggers:
+    - trigger: device
+      domain: mqtt
+      device_id: abc123
+      type: action
+      subtype: single
+  actions: []

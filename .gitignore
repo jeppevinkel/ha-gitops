@@ -1,3 +1,4 @@
 ha-gitops-data/
 test/*.log
 *.zip
+test/ci-fixture/secrets.yaml

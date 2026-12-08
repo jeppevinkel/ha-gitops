@@ -1,0 +1,14 @@
+# Fixture for the check-config action job in CI. The secrets in
+# secrets.sops.yaml are encrypted with a throwaway key; the check only needs
+# their names and types.
+homeassistant:
+  latitude: !secret latitude
+  media_dirs:
+    local: /config/media
+recorder:
+  db_url: !secret recorder_db_url
+automation: !include automations.yaml
+template:
+  - sensor:
+      - name: Echo
+        state: !secret echo_value

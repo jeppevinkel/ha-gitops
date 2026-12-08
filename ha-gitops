@@ -397,6 +397,14 @@ creation_rules:
 EOF
 }
 
+ha_gitops_ref() {
+  if [[ ${HA_GITOPS_VERSION:-dev} =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+    echo "v$HA_GITOPS_VERSION"
+  else
+    echo main
+  fi
+}
+
 copy_template() {
   local src dst
   (cd "$TEMPLATE_DIR" && find . -type f) | while read -r src; do
@@ -407,7 +415,8 @@ copy_template() {
       log "keeping existing $dst (template not copied)"
     else
       mkdir -p "$(dirname "$CONFIG_DIR/$dst")"
-      cp "$TEMPLATE_DIR/$src" "$CONFIG_DIR/$dst"
+      # pin the CI check action to the release this image was built from
+      sed "s|__HA_GITOPS_REF__|$(ha_gitops_ref)|g" "$TEMPLATE_DIR/$src" > "$CONFIG_DIR/$dst"
     fi
   done
 }

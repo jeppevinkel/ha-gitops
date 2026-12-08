@@ -41,18 +41,29 @@ repository and runs next to your existing `homeassistant` container:
   credentials inside a URL (`db_url: mysql://user:pass@host/db`). Use `!secret`, or add
   `# gitops:allow` to a line that is a false positive. Run `ha-gitops scan` to check
   your config before bootstrapping.
-* **CI**: the repo gets a GitHub Actions workflow that runs `check_config` with
-  the same HA version as the host (`.HA_VERSION`), using typed dummy secrets.
+* **CI**: the repo gets a small workflow that uses this repo's `check-config` action,
+  pinned to the release that bootstrapped it and kept up to date by Dependabot
+  (`.github/dependabot.yml`). It runs Home Assistant's own config check against
+  `.HA_VERSION` with typed dummy secrets, and is stricter than HA's check:
+  * **fails on:** YAML/core errors, invalid integration options (HA's check only
+    *warns* about these), and errors logged while validating automations and scripts
+    (HA only disables those at runtime).
+  * **notices only:** automation/script errors that only say a device or entity is
+    unknown. The device and entity registries live in `.storage`, which isn't in git.
+  * **warnings only:** integrations that aren't found (custom integrations are often
+    not in git) and other logged warnings, such as deprecated options.
 
 ## Layout
 
 ```
 Dockerfile                    image (Alpine + git + sops + age + curl + jq)
 ha-gitops                     the script (run | sync | keygen | bootstrap | restore | ...)
-template/                     copied into /config on bootstrap (.gitignore, CI workflow)
+template/                     copied into /config on bootstrap (.gitignore, CI workflow, Dependabot)
+check-config/                 GitHub Action used by config repos' CI workflow
 docker-compose.example.yml    HA + ha-gitops service
 test/e2e.sh                   end-to-end test against real HA 2026.12.0
-test/ci-check.sh              tests the CI workflow logic
+test/ci-check.sh              tests the check-config action's rules
+test/ci-fixture/              config the action is run against in this repo's CI
 .github/workflows/image.yaml  runs the tests, then builds and pushes the image to GHCR
 ```
 
@@ -202,20 +213,24 @@ docker compose restart homeassistant
   [YAML mode](https://www.home-assistant.io/dashboards/dashboards/#adding-yaml-dashboards).
 * **Invalid individual automations** (e.g. an unknown trigger type) do not fail HA's
   config check. HA loads them as disabled and logs an error. The host-side check
-  therefore lets them through. The CI workflow is stricter and fails on any
-  logged `ERROR:`, so use PRs if you want that safety net.
+  therefore lets them through. The CI check is stricter and fails on them (except
+  errors that only say a device or entity is unknown), so use PRs if you want that
+  safety net.
 * HA rewrites `automations.yaml`/`scripts.yaml`/`scenes.yaml` in its own format
   (and drops comments) when you save in the UI. Put hand-written automations you want to keep
   formatted in a separate file/package, e.g. `automation manual: !include_dir_merge_list automations/`.
 * `reload_all` only reloads integrations that support reloading. Adding a brand-new
   YAML integration in a package (not `configuration.yaml`) may need `[restart]`
   in the commit message.
-* The CI check uses dummy secret values. If an option needs e.g. a valid URL,
-  put an override in `.github/ci-secrets.yaml` (plain dummy values, committed).
+* The CI check uses dummy secret values: typed from `secrets.sops.yaml`, with a SQLite
+  URL for names ending in `db_url` and an `https://` URL for names ending in `url`. If an
+  option needs another format, put an override in `.github/ci-secrets.yaml` (plain
+  dummy values, committed).
 * Custom integrations are not in git by default (reinstall them from the Marketplace,
   or legacy HACS on older HA versions). For a missing
-  integration, HA's config check only prints a *warning* and passes, so CI doesn't
-  validate that integration's YAML (a misspelled integration name also just warns).
+  integration, HA's config check only prints a *warning*, so CI shows a warning and
+  doesn't validate that integration's YAML (a misspelled integration name also just
+  warns).
   To have CI check it, and to make the repo complete for a restore, version the
   integration: un-comment the `custom_components` lines in `.gitignore`, either for
   all integrations or only selected ones. Selecting is usually better, because some
@@ -236,10 +251,17 @@ docker compose restart homeassistant
 Pin a minor version (e.g. `:0.1`) in your stack. To release, push a tag like `v0.1.1`.
 Every image is only published after the end-to-end tests pass in CI.
 
+### Repos bootstrapped before v0.1.5
+
+Those got a copy of the check script instead of the action. To switch, replace
+`.github/workflows/check-config.yaml` and add `.github/dependabot.yml` with the files
+from [`template/.github/`](template/.github) (set the `@…` ref to the release you
+run), and delete `.github/scripts/stub_secrets.py`.
+
 ## Testing
 
 ```sh
 test/e2e.sh        # real HA 2026.12.0 + sidecar + local git remote, ~2 min
-test/ci-check.sh   # the GitHub workflow's check against valid/invalid configs
+test/ci-check.sh   # the check-config action's rules against valid/invalid configs
 test/scan-check.sh # plaintext-secret scanner against known leaks / clean lines
 ```

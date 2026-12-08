@@ -95,6 +95,10 @@ grep -qE '^(secrets\.yaml|\.storage|home-assistant)' <<< "$files" && fail "sensi
 pass "secrets.yaml, .storage, db, logs not committed"
 ws 'git grep -q -e hello-v1 -e hunter2 $(git rev-list --all)' && fail "plaintext secret in git history"
 pass "no plaintext secrets in git history"
+wf=$(ws 'cat .github/workflows/check-config.yaml; ls .github')
+expect_in "$wf" "uses: jeppevinkel/ha-gitops/check-config@main"
+grep -q __HA_GITOPS_REF__ <<< "$wf" && fail "placeholder left in workflow"
+expect_in "$wf" "dependabot.yml"
 
 step "collaborator adds an automation -> pulled and reloaded"
 ws 'cat > automations.yaml << EOF
