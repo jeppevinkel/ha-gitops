@@ -1,0 +1,30 @@
+services:
+  homeassistant:
+    restart: always
+    image: homeassistant/home-assistant:2026.12.0
+    #ports:
+    #  - 8123:8123
+    volumes:
+      - hass-config:/config
+      - /etc/localtime:/etc/localtime:ro
+    network_mode: host
+
+  ha-gitops:
+    restart: always
+    image: ghcr.io/jeppevinkel/ha-gitops:0.1
+    network_mode: host # reaches HA at 127.0.0.1:8123
+    volumes:
+      - hass-config:/config # same volume as Home Assistant
+      - ./ha-gitops-data:/gitops # age key, SSH deploy key, HA token -- NOT in git, back it up!
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      GIT_REMOTE: git@github.com:YOUR_USER/home-assistant-config.git
+      GIT_BRANCH: main
+      SYNC_INTERVAL: 60
+      HA_URL: http://127.0.0.1:8123
+      # AUTO_COMMIT: "true"   # commit changes made on the host / in the UI
+      # AUTO_PUSH: "true"     # push them (deploy key needs write access)
+      # RESTART_REGEX: '^(configuration\.yaml|custom_components/)'
+
+volumes:
+  hass-config:

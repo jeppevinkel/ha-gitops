@@ -1,0 +1,463 @@
+#!/usr/bin/env bash
+# ha-gitops: keep a Home Assistant config directory in sync with a git repository.
+#
+#   remote -> HA : pull new commits, validate them with HA's own config check,
+#                  then reload (or restart) Home Assistant. Invalid commits are
+#                  rolled back and reported as a persistent notification.
+#   HA -> remote : changes made on the host (e.g. automations edited in the UI)
+#                  are committed and pushed automatically.
+#   secrets      : secrets.yaml is never committed; it is stored encrypted with
+#                  sops/age as secrets.sops.yaml and decrypted on the host.
+set -euo pipefail
+
+CONFIG_DIR=${CONFIG_DIR:-/config}
+GITOPS_DIR=${GITOPS_DIR:-/gitops}
+GIT_REMOTE=${GIT_REMOTE:-}
+GIT_BRANCH=${GIT_BRANCH:-main}
+SYNC_INTERVAL=${SYNC_INTERVAL:-60}
+HA_URL=${HA_URL:-http://127.0.0.1:8123}
+HA_TOKEN_FILE=${HA_TOKEN_FILE:-$GITOPS_DIR/ha_token}
+HA_TIMEOUT=${HA_TIMEOUT:-300}
+AUTO_COMMIT=${AUTO_COMMIT:-true}
+AUTO_PUSH=${AUTO_PUSH:-true}
+CONFLICT_BRANCH=${CONFLICT_BRANCH:-ha-gitops/conflict}
+# Changed paths matching this regex trigger a full restart instead of reload_all.
+RESTART_REGEX=${RESTART_REGEX:-'^(configuration\.yaml|custom_components/)'}
+# Changed paths matching this regex never trigger a reload.
+IGNORE_REGEX=${IGNORE_REGEX:-'^(\.github/|\.gitignore$|\.sops\.yaml$|\.HA_VERSION$|README)'}
+SSH_KEY=${SSH_KEY:-$GITOPS_DIR/id_ed25519}
+export SOPS_AGE_KEY_FILE=${SOPS_AGE_KEY_FILE:-$GITOPS_DIR/age.key}
+export GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-Home Assistant}
+export GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-ha-gitops@localhost}
+export GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}
+export GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}
+
+TEMPLATE_DIR=/usr/share/ha-gitops/template
+SECRETS=secrets.yaml
+SECRETS_ENC=secrets.sops.yaml
+STATE_DIR=$CONFIG_DIR/.git/ha-gitops
+NOTIFICATION_ID=ha_gitops
+
+if [[ -z ${GIT_SSH_COMMAND:-} && -f $SSH_KEY ]]; then
+  export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$GITOPS_DIR/known_hosts -o StrictHostKeyChecking=accept-new"
+fi
+if [[ -z ${HA_TOKEN:-} && -f $HA_TOKEN_FILE ]]; then
+  HA_TOKEN=$(tr -d '[:space:]' < "$HA_TOKEN_FILE")
+fi
+HA_TOKEN=${HA_TOKEN:-}
+
+log() { printf '%s [ha-gitops] %s\n' "$(date '+%F %T')" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+g() { git -C "$CONFIG_DIR" "$@"; }
+is_true() { [[ ${1,,} =~ ^(1|true|yes|on)$ ]]; }
+
+# --------------------------------------------------------------------------
+# Home Assistant API
+# --------------------------------------------------------------------------
+ha_api() {
+  local method=$1 path=$2 data=${3:-}
+  [[ -n $HA_TOKEN ]] || { log "no HA token configured ($HA_TOKEN_FILE)"; return 1; }
+  curl -sS --fail-with-body --max-time "$HA_TIMEOUT" -X "$method" \
+    -H "Authorization: Bearer $HA_TOKEN" -H 'Content-Type: application/json' \
+    ${data:+--data "$data"} "$HA_URL$path"
+}
+
+ha_service() {
+  local data='{}'
+  [[ -n ${3:-} ]] && data=$3
+  ha_api POST "/api/services/$1/$2" "$data" > /dev/null
+}
+
+notify() {
+  local title=$1 message=$2
+  log "notify: $title"
+  ha_service persistent_notification create "$(jq -nc --arg t "$title" --arg m "$message" \
+    --arg id "$NOTIFICATION_ID" '{title: $t, message: $m, notification_id: $id}')" \
+    || log "could not create HA notification"
+  touch "$STATE_DIR/notified" 2> /dev/null || true
+}
+
+notify_clear() {
+  [[ -f $STATE_DIR/notified ]] || return 0
+  ha_service persistent_notification dismiss "{\"notification_id\":\"$NOTIFICATION_ID\"}" \
+    && rm -f "$STATE_DIR/notified"
+}
+
+# Returns 0 = valid, 1 = invalid (errors in $CHECK_ERRORS), 2 = check could not run.
+check_config() {
+  local res
+  CHECK_ERRORS=
+  if ! res=$(ha_api POST /api/config/core/check_config); then
+    log "config check could not run: $res"
+    return 2
+  fi
+  if [[ $(jq -r .result <<< "$res") == valid ]]; then
+    return 0
+  fi
+  CHECK_ERRORS=$(jq -r '.errors // "unknown error"' <<< "$res")
+  return 1
+}
+
+# --------------------------------------------------------------------------
+# Secrets (sops + age)
+# --------------------------------------------------------------------------
+file_hash() { sha256sum "$1" | cut -d' ' -f1; }
+
+sops_decrypt_to() { # sops_decrypt_to <output>
+  (cd "$CONFIG_DIR" && umask 077 && sops --decrypt --input-type yaml --output-type yaml "$SECRETS_ENC" > "$1")
+}
+
+# secrets.sops.yaml -> secrets.yaml
+secrets_decrypt() {
+  [[ -f $CONFIG_DIR/$SECRETS_ENC ]] || return 0
+  local tmp=$CONFIG_DIR/.$SECRETS.tmp
+  sops_decrypt_to "$tmp" || { rm -f "$tmp"; return 1; }
+  if cmp -s "$tmp" "$CONFIG_DIR/$SECRETS"; then
+    rm -f "$tmp"
+  else
+    mv "$tmp" "$CONFIG_DIR/$SECRETS"
+    log "decrypted $SECRETS_ENC -> $SECRETS"
+  fi
+  file_hash "$CONFIG_DIR/$SECRETS" > "$STATE_DIR/secrets.sha256"
+}
+
+# secrets.yaml -> secrets.sops.yaml (encrypts for the recipients in .sops.yaml)
+secrets_encrypt() {
+  local tmp=$CONFIG_DIR/.$SECRETS_ENC.tmp
+  (cd "$CONFIG_DIR" && sops --encrypt --input-type yaml --output-type yaml \
+    --filename-override "$SECRETS_ENC" "$SECRETS" > "$tmp") || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$CONFIG_DIR/$SECRETS_ENC"
+  file_hash "$CONFIG_DIR/$SECRETS" > "$STATE_DIR/secrets.sha256"
+  log "encrypted $SECRETS -> $SECRETS_ENC"
+}
+
+# Detect edits to the plaintext secrets.yaml made on this host and re-encrypt them,
+# so they are committed like any other local change.
+secrets_local_sync() {
+  local plain=$CONFIG_DIR/$SECRETS state=$STATE_DIR/secrets.sha256
+  [[ -f $plain ]] || { secrets_decrypt; return; }
+  if [[ -f $state && $(file_hash "$plain") == "$(< "$state")" ]]; then
+    return 0
+  fi
+  if [[ ! -f $state && -f $CONFIG_DIR/$SECRETS_ENC ]]; then
+    # First run on this host and a plaintext file already exists: the repo wins,
+    # but keep a backup of whatever was there.
+    local tmp=$CONFIG_DIR/.$SECRETS.tmp
+    sops_decrypt_to "$tmp"
+    if ! cmp -s "$tmp" "$plain"; then
+      local backup
+      backup="$plain.bak-$(date +%Y%m%d%H%M%S)"
+      cp -p "$plain" "$backup"
+      log "local $SECRETS differs from $SECRETS_ENC; backed it up to $(basename "$backup") and using the repo version"
+    fi
+    rm -f "$tmp"
+    secrets_decrypt
+    return
+  fi
+  secrets_encrypt
+}
+
+# --------------------------------------------------------------------------
+# Plaintext secret scanner (heuristic). Add "# gitops:allow" to a line to silence it.
+# --------------------------------------------------------------------------
+scan_plaintext_secrets() { # scan_plaintext_secrets <file>...  -> prints suspicious lines
+  local f files=()
+  for f in "$@"; do
+    [[ $f == *.yaml || $f == *.yml ]] || continue
+    [[ $(basename "$f") == "$SECRETS" || $(basename "$f") == "$SECRETS_ENC" ]] && continue
+    [[ -f $CONFIG_DIR/$f ]] && files+=("$f")
+  done
+  ((${#files[@]})) || return 0
+  (cd "$CONFIG_DIR" && grep -nHIEi \
+    '^[[:space:]]*(-[[:space:]]*)?"?([a-z_]*_)?(password|passwd|api_?key|token|client_secret|secret|private_key|psk)"?[[:space:]]*:[[:space:]]*[^[:space:]#!]' \
+    "${files[@]}") | grep -vE 'gitops:allow|:[[:space:]]*"?\{\{|:[[:space:]]*("|'"'"')?("|'"'"')?[[:space:]]*$' || true
+}
+
+# --------------------------------------------------------------------------
+# Sync
+# --------------------------------------------------------------------------
+commit_local_changes() {
+  g add -A
+  local files hits
+  files=$(g diff --cached --name-only)
+  [[ -n $files ]] || return 0
+  mapfile -t file_list <<< "$files"
+  hits=$(scan_plaintext_secrets "${file_list[@]}")
+  if [[ -n $hits ]]; then
+    g reset -q
+    log "refusing to commit, possible plaintext secrets:"$'\n'"$hits"
+    notify "ha-gitops: local changes NOT committed" \
+      "These lines look like plaintext secrets. Move them to secrets.yaml and use \`!secret\`, or append \`# gitops:allow\` to the line:"$'\n\n```\n'"$hits"$'\n```'
+    return 1
+  fi
+  g commit -q -m "Update from Home Assistant: $(tr '\n' ' ' <<< "$files" | sed 's/ $//')" \
+    -m "Automatically committed by ha-gitops from changes made on the Home Assistant host."
+  log "committed local changes: $(tr '\n' ' ' <<< "$files")"
+}
+
+apply_changes() { # apply_changes <old-rev> <remote-rev>
+  local prev=$1 remote=$2 changed relevant messages rc=0
+  changed=$(g diff --name-only "$prev" HEAD)
+  log "updated $(g rev-parse --short "$prev") -> $(g rev-parse --short HEAD): $(tr '\n' ' ' <<< "$changed")"
+  if ! secrets_decrypt; then
+    g reset -q --hard "$prev"
+    echo "$remote" > "$STATE_DIR/bad_rev"
+    notify "ha-gitops: could not decrypt secrets" \
+      "Commit \`$(g rev-parse --short "$remote")\` was not applied because $SECRETS_ENC could not be decrypted with this host's age key. Make sure the host's public key is a recipient in .sops.yaml and run \`sops updatekeys $SECRETS_ENC\`."
+    return 1
+  fi
+  relevant=$(grep -vE "$IGNORE_REGEX" <<< "$changed" || true)
+  if [[ -z $relevant ]]; then
+    log "no changes that affect Home Assistant"
+    rm -f "$STATE_DIR/bad_rev"
+    return 0
+  fi
+
+  check_config || rc=$?
+  if ((rc != 0)); then
+    g reset -q --hard "$prev"
+    secrets_decrypt || true
+    if ((rc == 1)); then
+      echo "$remote" > "$STATE_DIR/bad_rev"
+      log "configuration check FAILED, rolled back to $(g rev-parse --short "$prev"):"$'\n'"$CHECK_ERRORS"
+      notify "ha-gitops: configuration rejected" \
+        "Commit \`$(g rev-parse --short "$remote")\` from \`$GIT_BRANCH\` failed the configuration check and was **not** applied. The host stays on \`$(g rev-parse --short "$prev")\` until a new commit is pushed."$'\n\n```\n'"$CHECK_ERRORS"$'\n```'
+    fi
+    return 1
+  fi
+  rm -f "$STATE_DIR/bad_rev"
+
+  messages=$(g log --format=%B "$prev..HEAD")
+  if grep -qiF '[skip reload]' <<< "$messages"; then
+    log "[skip reload] found in commit message, not reloading"
+  elif grep -qE "$RESTART_REGEX" <<< "$relevant" || grep -qiF '[restart]' <<< "$messages"; then
+    log "restarting Home Assistant"
+    ha_service homeassistant restart || { log "restart request failed"; return 1; }
+  else
+    log "reloading YAML configuration (homeassistant.reload_all)"
+    ha_service homeassistant reload_all || { log "reload_all failed"; return 1; }
+  fi
+}
+
+cmd_sync() {
+  [[ -d $CONFIG_DIR/.git ]] || die "$CONFIG_DIR is not a git repository yet, run 'ha-gitops bootstrap' or 'ha-gitops restore'"
+  mkdir -p "$STATE_DIR"
+  exec 9> "$STATE_DIR/lock"
+  flock -n 9 || { log "another sync is running"; return 0; }
+
+  # Never touch files we can't validate.
+  if ! ha_api GET /api/ > /dev/null 2>&1; then
+    log "Home Assistant API not reachable at $HA_URL, skipping"
+    return 0
+  fi
+
+  secrets_local_sync
+  g fetch -q origin "$GIT_BRANCH" || { log "git fetch failed"; return 1; }
+  local remote prev ok=1
+  remote=$(g rev-parse "origin/$GIT_BRANCH")
+
+  # 1. local (host/UI) changes
+  if [[ -n $(g status --porcelain) ]]; then
+    if is_true "$AUTO_COMMIT"; then
+      commit_local_changes || return 1
+    else
+      log "working tree has local changes and AUTO_COMMIT is off; not pulling"
+      notify "ha-gitops: local changes block sync" "Uncommitted changes in /config:"$'\n```\n'"$(g status --short)"$'\n```'
+      return 1
+    fi
+  fi
+  prev=$(g rev-parse HEAD)
+
+  # 2. incoming commits
+  if g merge-base --is-ancestor "$remote" HEAD; then
+    : # nothing new upstream
+  elif [[ -f $STATE_DIR/bad_rev && $remote == "$(< "$STATE_DIR/bad_rev")" ]]; then
+    ok=0 # already rejected this revision; wait for a new push
+  elif ! g rebase -q "$remote" > /dev/null 2>&1; then
+    g rebase --abort > /dev/null 2>&1 || true
+    echo "$remote" > "$STATE_DIR/bad_rev"
+    g push -q -f origin "HEAD:refs/heads/$CONFLICT_BRANCH" || true
+    notify "ha-gitops: merge conflict" \
+      "Changes made on the host conflict with \`$GIT_BRANCH\`. The host's version was pushed to branch \`$CONFLICT_BRANCH\`. Merge it into \`$GIT_BRANCH\` (with a merge commit) and the host will pick it up. Or run \`ha-gitops reset-to-remote\` on the host to discard the host's changes."
+    return 1
+  else
+    apply_changes "$prev" "$remote" || return 1
+  fi
+
+  # 3. outgoing commits
+  if is_true "$AUTO_PUSH" && [[ $(g rev-parse HEAD) != "$remote" ]] && g merge-base --is-ancestor "$remote" HEAD; then
+    if g push -q origin "HEAD:refs/heads/$GIT_BRANCH"; then
+      log "pushed $(g rev-parse --short HEAD) to $GIT_BRANCH"
+      g fetch -q origin "$GIT_BRANCH" || true
+    else
+      log "git push failed"
+      ok=0
+    fi
+  fi
+  ((ok)) && notify_clear
+  return 0
+}
+
+cmd_run() {
+  log "ha-gitops ${HA_GITOPS_VERSION:-dev} watching $GIT_REMOTE ($GIT_BRANCH) every ${SYNC_INTERVAL}s; config dir $CONFIG_DIR"
+  trap 'exit 0' TERM INT
+  while true; do
+    if [[ -d $CONFIG_DIR/.git ]]; then
+      "$0" sync || log "sync cycle failed (will retry)"
+    else
+      log "$CONFIG_DIR is not a git repository yet; run 'ha-gitops bootstrap' (or 'restore')"
+    fi
+    sleep "$SYNC_INTERVAL" &
+    wait $!
+  done
+}
+
+# --------------------------------------------------------------------------
+# Setup commands
+# --------------------------------------------------------------------------
+cmd_keygen() {
+  mkdir -p "$GITOPS_DIR" && chmod 700 "$GITOPS_DIR"
+  if [[ ! -f $SOPS_AGE_KEY_FILE ]]; then
+    (umask 077 && age-keygen -o "$SOPS_AGE_KEY_FILE" 2> /dev/null)
+    log "created age key $SOPS_AGE_KEY_FILE"
+  fi
+  if [[ ! -f $SSH_KEY ]]; then
+    ssh-keygen -q -t ed25519 -N '' -C "ha-gitops@$(hostname)" -f "$SSH_KEY"
+    log "created SSH deploy key $SSH_KEY"
+  fi
+  echo
+  echo "age public key (put in .sops.yaml; collaborators add theirs too):"
+  echo "  $(age-keygen -y "$SOPS_AGE_KEY_FILE")"
+  echo
+  echo "SSH deploy key (add to the repo with *write* access if AUTO_PUSH=true):"
+  echo "  $(cat "$SSH_KEY.pub")"
+  echo
+  echo "BACK UP $SOPS_AGE_KEY_FILE somewhere safe (e.g. a password manager)."
+  echo "Without it, secrets.sops.yaml cannot be decrypted."
+}
+
+write_sops_config() {
+  [[ -f $CONFIG_DIR/.sops.yaml ]] && return 0
+  [[ -f $SOPS_AGE_KEY_FILE ]] || die "no age key at $SOPS_AGE_KEY_FILE, run 'ha-gitops keygen' first"
+  cat > "$CONFIG_DIR/.sops.yaml" << EOF
+# Who can decrypt secrets.sops.yaml. Add one age public key per person/host,
+# then run: sops updatekeys secrets.sops.yaml
+creation_rules:
+  - path_regex: (^|/)secrets\.sops\.yaml$
+    age: >-
+      $(age-keygen -y "$SOPS_AGE_KEY_FILE")
+EOF
+}
+
+copy_template() {
+  local src dst
+  (cd "$TEMPLATE_DIR" && find . -type f) | while read -r src; do
+    src=${src#./}
+    dst=$src
+    [[ $src == gitignore ]] && dst=.gitignore # stored without the dot so it doesn't affect this repo
+    if [[ -e $CONFIG_DIR/$dst ]]; then
+      log "keeping existing $dst (template not copied)"
+    else
+      mkdir -p "$(dirname "$CONFIG_DIR/$dst")"
+      cp "$TEMPLATE_DIR/$src" "$CONFIG_DIR/$dst"
+    fi
+  done
+}
+
+cmd_bootstrap() {
+  local force=0
+  [[ ${1:-} == --force ]] && force=1
+  [[ -n $GIT_REMOTE ]] || die "GIT_REMOTE is not set"
+  [[ -d $CONFIG_DIR/.git ]] && die "$CONFIG_DIR is already a git repository"
+  [[ -f $SOPS_AGE_KEY_FILE ]] || die "no age key, run 'ha-gitops keygen' first"
+  if git ls-remote --exit-code --heads "$GIT_REMOTE" "$GIT_BRANCH" > /dev/null 2>&1; then
+    die "branch $GIT_BRANCH already exists on $GIT_REMOTE; use 'ha-gitops restore' to deploy an existing repo"
+  fi
+
+  git init -q -b "$GIT_BRANCH" "$CONFIG_DIR"
+  mkdir -p "$STATE_DIR"
+  g remote add origin "$GIT_REMOTE"
+  copy_template
+  write_sops_config
+  if [[ -f $CONFIG_DIR/$SECRETS ]]; then
+    secrets_encrypt
+  fi
+  g add -A
+  local hits
+  mapfile -t staged < <(g diff --cached --name-only)
+  hits=$(scan_plaintext_secrets "${staged[@]}")
+  if [[ -n $hits ]] && ((!force)); then
+    echo "$hits"
+    rm -rf "$CONFIG_DIR/.git"
+    die "the lines above look like plaintext secrets. Move them to secrets.yaml (use !secret) or append '# gitops:allow', then re-run. (--force skips this check)"
+  fi
+  echo "Files that will be committed:"
+  g diff --cached --name-only | sed 's/^/  /'
+  g commit -q -m "Import Home Assistant configuration"
+  g push -q -u origin "$GIT_BRANCH"
+  log "bootstrap complete, pushed to $GIT_REMOTE ($GIT_BRANCH)"
+}
+
+cmd_restore() {
+  [[ -n $GIT_REMOTE ]] || die "GIT_REMOTE is not set"
+  [[ -d $CONFIG_DIR/.git ]] && die "$CONFIG_DIR is already a git repository"
+  git init -q -b "$GIT_BRANCH" "$CONFIG_DIR"
+  mkdir -p "$STATE_DIR"
+  g remote add origin "$GIT_REMOTE"
+  g fetch -q origin "$GIT_BRANCH"
+  g checkout -q -f -B "$GIT_BRANCH" "origin/$GIT_BRANCH"
+  g branch -q -u "origin/$GIT_BRANCH"
+  secrets_local_sync
+  log "restored $GIT_REMOTE ($GIT_BRANCH) into $CONFIG_DIR; restart Home Assistant to load it"
+}
+
+cmd_reset_to_remote() {
+  mkdir -p "$STATE_DIR"
+  g fetch -q origin "$GIT_BRANCH"
+  local prev
+  prev=$(g rev-parse HEAD)
+  g reset -q --hard "origin/$GIT_BRANCH"
+  g clean -q -fd
+  rm -f "$STATE_DIR/bad_rev" "$STATE_DIR/secrets.sha256"
+  log "reset to origin/$GIT_BRANCH (discarded local changes)"
+  apply_changes "$prev" "$(g rev-parse HEAD)"
+}
+
+cmd_status() {
+  g status -sb
+  echo "last commits:"
+  g log --oneline -5 | sed 's/^/  /'
+  [[ -f $STATE_DIR/bad_rev ]] && echo "rejected remote revision: $(< "$STATE_DIR/bad_rev")"
+  return 0
+}
+
+usage() {
+  cat << EOF
+usage: ha-gitops <command>
+  run               sync every \$SYNC_INTERVAL seconds (default)
+  sync              run a single sync cycle
+  keygen            create the age key + SSH deploy key in $GITOPS_DIR and print public keys
+  bootstrap         turn the existing config dir into a repo and push it (empty remote)
+  restore           check out an existing repo into the config dir (new/rebuilt host)
+  encrypt-secrets   secrets.yaml -> secrets.sops.yaml
+  decrypt-secrets   secrets.sops.yaml -> secrets.yaml
+  reset-to-remote   discard local changes on the host and apply the remote branch
+  check             ask Home Assistant to validate the current config
+  status            show repo status
+EOF
+}
+
+case ${1:-run} in
+  run) cmd_run ;;
+  sync) mkdir -p "$STATE_DIR" 2> /dev/null || true; cmd_sync ;;
+  keygen) cmd_keygen ;;
+  bootstrap) shift; cmd_bootstrap "$@" ;;
+  restore) cmd_restore ;;
+  encrypt-secrets) mkdir -p "$STATE_DIR"; secrets_encrypt ;;
+  decrypt-secrets) mkdir -p "$STATE_DIR"; secrets_decrypt ;;
+  reset-to-remote) cmd_reset_to_remote ;;
+  check) if check_config; then echo valid; else echo "invalid: ${CHECK_ERRORS:-check failed}"; exit 1; fi ;;
+  status) cmd_status ;;
+  -h | --help | help) usage ;;
+  *) usage; exit 1 ;;
+esac

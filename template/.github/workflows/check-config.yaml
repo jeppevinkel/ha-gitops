@@ -1,0 +1,33 @@
+name: Check Home Assistant configuration
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Real secrets are encrypted and not available in CI. Generate a
+      # secrets.yaml with typed dummy values for every key in secrets.sops.yaml
+      # (override specific values in .github/ci-secrets.yaml if validation needs
+      # e.g. a valid URL), then run Home Assistant's own config check using the
+      # same version as the host (.HA_VERSION is committed by ha-gitops).
+      - name: Run check_config
+        run: |
+          version=$(cat .HA_VERSION 2>/dev/null || echo stable)
+          echo "Checking against Home Assistant $version"
+          docker run --rm -v "$PWD:/config" --entrypoint sh \
+            "ghcr.io/home-assistant/home-assistant:$version" -c '
+              set -e
+              python /config/.github/scripts/stub_secrets.py > /config/secrets.yaml
+              rc=0
+              python -m homeassistant --script check_config --config /config > /tmp/out 2>&1 || rc=$?
+              cat /tmp/out
+              # Strict: invalid automations/scripts only log an ERROR and get
+              # disabled at runtime, so treat logged errors as failures too.
+              if grep -q "^ERROR:" /tmp/out; then echo "::error::Errors logged during config check"; exit 1; fi
+              exit $rc
+            '

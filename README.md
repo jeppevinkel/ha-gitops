@@ -1,0 +1,199 @@
+# Home Assistant config in git (ha-gitops)
+
+[![Test and publish image](https://github.com/jeppevinkel/ha-gitops/actions/workflows/image.yaml/badge.svg)](https://github.com/jeppevinkel/ha-gitops/actions/workflows/image.yaml)
+
+Image: `ghcr.io/jeppevinkel/ha-gitops` (linux/amd64, arm64, arm/v7)
+
+A small sidecar container that keeps your Home Assistant `/config` in a git
+repository and runs next to your existing `homeassistant` container:
+
+```
+ you / collaborators ──push──▶  GitHub repo  ◀──push── UI edits (auto-committed)
+                                    │  poll every 60s
+                                    ▼
+                    ha-gitops sidecar (shares the hass-config volume)
+                    1. pull new commits
+                    2. decrypt secrets.sops.yaml -> secrets.yaml
+                    3. ask HA to validate the config (HA's own check)
+                         invalid -> roll back + notification in HA
+                    4. reload_all, or restart if needed
+```
+
+* **Allow-list `.gitignore`**: only YAML config and known config folders go into git.
+  `.storage/` (auth, registries), the database, logs and anything unexpected stay out.
+* **Secrets**: `secrets.yaml` is never committed. It is stored as
+  `secrets.sops.yaml`, encrypted with [sops](https://github.com/getsops/sops) +
+  [age](https://github.com/FiloSottile/age). Keys stay readable, so diffs still
+  show *which* secret changed. The host decrypts it automatically.
+* **Safe deploys**: new commits are only applied after Home Assistant's own config
+  check (`POST /api/config/core/check_config`) passes. A failing commit is rolled
+  back on the host, you get a persistent notification in HA, and that commit is
+  not retried. Push a fix and it is picked up.
+* **Reload vs restart**: most changes go through `homeassistant.reload_all`.
+  Changes to `configuration.yaml` or `custom_components/` trigger a restart.
+  Commit message tags override this: `[restart]` forces a restart,
+  `[skip reload]` skips reloading.
+* **Two-way sync**: automations, scripts and scenes you edit in the UI are written
+  to YAML by HA. The sidecar commits and pushes them (`Update from Home Assistant: automations.yaml`).
+  Edits to `secrets.yaml` on the host are re-encrypted and pushed the same way.
+* **Leak guard**: commits (bootstrap and auto-commits) are refused if a line looks like a
+  plaintext secret (`password: hunter2`, `api_key: ...`). Use `!secret`, or add
+  `# gitops:allow` to a line that is a false positive.
+* **CI**: the repo gets a GitHub Actions workflow that runs `check_config` with
+  the same HA version as the host (`.HA_VERSION`), using typed dummy secrets.
+
+## Layout
+
+```
+Dockerfile                    image (Alpine + git + sops + age + curl + jq)
+ha-gitops                     the script (run | sync | keygen | bootstrap | restore | ...)
+template/                     copied into /config on bootstrap (.gitignore, CI workflow)
+docker-compose.example.yml    HA + ha-gitops service
+test/e2e.sh                   end-to-end test against real HA 2026.12.0
+test/ci-check.sh              tests the CI workflow logic
+.github/workflows/image.yaml  runs the tests, then builds and pushes the image to GHCR
+```
+
+## Setup
+
+On the Docker host, next to your compose file:
+
+1. **Add the `ha-gitops` service** from [`docker-compose.example.yml`](docker-compose.example.yml)
+   to your stack. Your `homeassistant` service is unchanged. Set `GIT_REMOTE` to your config repo.
+
+2. **Create an empty private repo** on GitHub, e.g. `home-assistant-config`.
+   Don't add a README, because bootstrap expects an empty repo.
+
+3. **Generate keys**:
+   ```sh
+   docker compose pull ha-gitops
+   docker compose run --rm ha-gitops keygen
+   ```
+   This creates `./ha-gitops-data/age.key` and `./ha-gitops-data/id_ed25519` and prints
+   both public keys. Add the SSH public key as a **deploy key with write access**
+   (repo → Settings → Deploy keys).
+   **Back up `age.key`** (e.g. in a password manager). Without it the encrypted secrets can't be recovered.
+
+4. **Create a long-lived access token** in HA (Profile → Security → Long-lived
+   access tokens). It must belong to an admin user. Save it (the directory was
+   created root-owned with mode 700 by `keygen`):
+   ```sh
+   sudo nano ha-gitops-data/ha_token
+   ```
+
+5. **Move secrets out of `configuration.yaml`** into `secrets.yaml`:
+   ```yaml
+   # configuration.yaml
+   password: !secret mqtt_password
+   # secrets.yaml
+   mqtt_password: hunter2
+   ```
+   If you skip this, bootstrap lists the suspicious lines and refuses to commit.
+
+6. **Import and push**:
+   ```sh
+   docker compose run --rm ha-gitops bootstrap
+   ```
+   This prints the list of committed files. Check that it looks right.
+
+7. **Start the sidecar**:
+   ```sh
+   docker compose up -d ha-gitops
+   docker compose logs -f ha-gitops
+   ```
+
+### Working from your own machine
+
+Install `sops` and `age`, clone the repo, and edit as usual. To edit secrets:
+
+```sh
+sops secrets.sops.yaml          # opens decrypted in $EDITOR, re-encrypts on save
+```
+
+You need an age key that can decrypt the file. Either:
+* **Simple**: copy the host's `age.key` to `~/.config/sops/age/keys.txt`.
+* **Better** (one key per person/host): run `age-keygen -o ~/.config/sops/age/keys.txt`, add
+  your public key to `.sops.yaml` (comma-separated after the host's key), push, then
+  re-encrypt the data key on the host:
+  `docker compose exec ha-gitops sh -c 'cd /config && sops updatekeys -y secrets.sops.yaml'`.
+  The sidecar commits and pushes the result.
+
+## Day to day
+
+| What happens | Result |
+|---|---|
+| Push a change to `automations.yaml`, `scripts.yaml`, packages, … | Validated, then `reload_all` within ~60s |
+| Push a change to `configuration.yaml` / `custom_components/` | Validated, then HA restarts |
+| Commit message contains `[restart]` / `[skip reload]` | Forces restart / skips reload |
+| Push a broken config | Not applied, host rolls back, notification in HA |
+| Edit an automation in the HA UI | Committed and pushed by the sidecar |
+| Both edited the same thing | Host pushes branch `ha-gitops/conflict` + notification. Merge it into `main` **with a merge commit**, or discard the host's side with `docker compose exec ha-gitops ha-gitops reset-to-remote` |
+| Plaintext secret appears in a host-side change | Not committed, notification in HA |
+
+Useful commands (`docker compose exec ha-gitops ha-gitops <cmd>`): `sync`,
+`status`, `check`, `reset-to-remote`, `encrypt-secrets`, `decrypt-secrets`.
+
+### Rebuilding the host / disaster recovery
+
+Restoring an HA backup brings back everything, including `.storage/`. If you only
+need the YAML config on a fresh volume, restore `ha-gitops-data/` (age key, deploy key, token), then:
+
+```sh
+docker compose run --rm ha-gitops restore   # checks out the repo + decrypts secrets
+docker compose restart homeassistant
+```
+
+## Configuration (environment variables)
+
+| Variable | Default | |
+|---|---|---|
+| `GIT_REMOTE` | – | e.g. `git@github.com:you/home-assistant-config.git` |
+| `GIT_BRANCH` | `main` | |
+| `SYNC_INTERVAL` | `60` | seconds between polls |
+| `HA_URL` | `http://127.0.0.1:8123` | the sidecar uses host networking like HA |
+| `HA_TOKEN` / `HA_TOKEN_FILE` | `/gitops/ha_token` | admin long-lived token |
+| `AUTO_COMMIT` | `true` | commit host/UI changes. If `false`, local changes block pulling (with a notification) |
+| `AUTO_PUSH` | `true` | push those commits |
+| `RESTART_REGEX` | `^(configuration\.yaml\|custom_components/)` | changed paths that need a restart |
+| `IGNORE_REGEX` | `^(\.github/\|\.gitignore$\|\.sops\.yaml$\|\.HA_VERSION$\|README)` | changed paths that need no reload |
+
+## Limitations / things to know
+
+* **Not a backup of everything.** `.storage/` holds UI-configured integrations,
+  devices/entities, users and UI-mode dashboards. These are deliberately not in git. Keep
+  using HA backups for them. If you want dashboards in git, switch them to
+  [YAML mode](https://www.home-assistant.io/dashboards/dashboards/#adding-yaml-dashboards).
+* **Invalid individual automations** (e.g. an unknown trigger type) do not fail HA's
+  config check. HA loads them as disabled and logs an error. The host-side check
+  therefore lets them through. The CI workflow is stricter and fails on any
+  logged `ERROR:`, so use PRs if you want that safety net.
+* HA rewrites `automations.yaml`/`scripts.yaml`/`scenes.yaml` in its own format
+  (and drops comments) when you save in the UI. Put hand-written automations you want to keep
+  formatted in a separate file/package, e.g. `automation manual: !include_dir_merge_list automations/`.
+* `reload_all` only reloads integrations that support reloading. Adding a brand-new
+  YAML integration in a package (not `configuration.yaml`) may need `[restart]`
+  in the commit message.
+* The CI check uses dummy secret values. If an option needs e.g. a valid URL,
+  put an override in `.github/ci-secrets.yaml` (plain dummy values, committed).
+* Custom integrations are not in git by default (HACS reinstalls them). CI will
+  report them as missing. Un-comment the `custom_components` lines in `.gitignore`
+  if you want them versioned.
+* The `ha-gitops-data/` directory contains the only keys to your secrets. Keep it out
+  of any repo and back it up separately.
+
+## Image tags
+
+| Tag | Built from |
+|---|---|
+| `0.1.0`, `0.1`, `0`, `latest` | git tags `v*` (releases) |
+| `main`, `sha-<commit>` | every push to `main` |
+
+Pin a minor version (e.g. `:0.1`) in your stack. To release, push a tag like `v0.1.1`.
+Every image is only published after the end-to-end tests pass in CI.
+
+## Testing
+
+```sh
+test/e2e.sh        # real HA 2026.12.0 + sidecar + local git remote, ~2 min
+test/ci-check.sh   # the GitHub workflow's check against valid/invalid configs
+```

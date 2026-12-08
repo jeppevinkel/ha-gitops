@@ -1,0 +1,19 @@
+default_config:
+
+homeassistant:
+  name: Test home
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+template:
+  - sensor:
+      - name: Secret echo
+        state: !secret echo_value
+
+rest_command:
+  ping:
+    url: http://example.invalid
+    username: admin
+    password: hunter2

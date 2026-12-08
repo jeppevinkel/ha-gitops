@@ -1,0 +1,44 @@
+# Allow-list: everything in the Home Assistant config dir is ignored unless it
+# is explicitly listed below. This keeps .storage/ (auth tokens, registries),
+# databases, logs and anything else unexpected out of git.
+/*
+
+!/.gitignore
+!/.sops.yaml
+!/.github/
+!/.HA_VERSION
+!/README.md
+
+# Top-level YAML (configuration.yaml, automations.yaml, scripts.yaml, ...)
+!/*.yaml
+!/*.yml
+
+# Common folders for split configuration. Add your own with "!/<folder>/".
+!/automations/
+!/blueprints/
+!/custom_templates/
+!/dashboards/
+!/includes/
+!/integrations/
+!/lovelace/
+!/packages/
+!/python_scripts/
+!/scenes/
+!/scripts/
+!/templates/
+!/themes/
+!/www/
+# HACS-managed frontend resources (reinstalled by HACS)
+/www/community/
+# Uncomment to also version custom integrations (otherwise reinstall via HACS):
+# !/custom_components/
+# /custom_components/hacs/
+
+# Never commit these, even inside allowed folders.
+secrets.yaml
+secrets.yaml.bak-*
+*.db
+*.db-*
+*.log
+*.log.*
+__pycache__/
