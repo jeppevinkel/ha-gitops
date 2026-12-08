@@ -98,6 +98,15 @@ On the Docker host, next to your compose file:
    # secrets.yaml
    recorder_db_url: "mysql://user:pass@127.0.0.1/ha_db?charset=utf8mb4"
    ```
+   Secret *files* pulled in with `!include` (e.g. a Google Assistant service account
+   JSON) are not committed, because only YAML is on the allow-list. Paste their content into
+   `secrets.yaml` as a value instead (JSON is valid YAML), and sops encrypts every field:
+   ```yaml
+   google_assistant:
+     service_account: !secret google_service_account
+   # secrets.yaml
+   google_service_account: {"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\n...", ...}
+   ```
    Check with `docker compose run --rm ha-gitops scan`. If you skip this, bootstrap lists
    the suspicious lines and refuses to commit.
 
@@ -186,9 +195,12 @@ docker compose restart homeassistant
   in the commit message.
 * The CI check uses dummy secret values. If an option needs e.g. a valid URL,
   put an override in `.github/ci-secrets.yaml` (plain dummy values, committed).
-* Custom integrations are not in git by default (HACS reinstalls them). CI will
-  report them as missing. Un-comment the `custom_components` lines in `.gitignore`
-  if you want them versioned.
+* Custom integrations are not in git by default (HACS reinstalls them). For a missing
+  integration, HA's config check only prints a *warning* and passes, so CI doesn't
+  validate that integration's YAML (a misspelled integration name also just warns).
+  To have CI check it, and to make the repo complete for a restore, version the
+  integration: un-comment the `custom_components` lines in `.gitignore`. HACS
+  updates on the host are then auto-committed like any other change.
 * The `ha-gitops-data/` directory contains the only keys to your secrets. Keep it out
   of any repo and back it up separately.
 
