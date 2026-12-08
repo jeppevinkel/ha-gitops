@@ -12,3 +12,6 @@ rest:
   webhook_id: abc123
   entity_id: sensor.token_count
   example: mysql://user:password@host/db  # gitops:allow
+  password: ${GO2RTC_API_PASSWORD}
+  password: "${GO2RTC_RTSP_PASSWORD}"
+  api_key: '${API_KEY:default}'  # env reference with default
