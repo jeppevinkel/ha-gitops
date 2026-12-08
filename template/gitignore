@@ -31,7 +31,13 @@
 # Dashboard plugins installed by the Marketplace (or legacy HACS); reinstalled from there.
 # Themes and custom_templates it installs are allowed above and get committed.
 /www/community/
-# Uncomment to also version custom integrations (otherwise reinstall them from the Marketplace):
+# Custom integrations are not versioned (reinstall them from the Marketplace).
+# To version only some of them, e.g. those configured in YAML so the CI check
+# validates their config, un-comment the first two lines and list each one:
+# !/custom_components/
+# /custom_components/*
+# !/custom_components/composite/
+# To version all of them instead, un-comment only:
 # !/custom_components/
 # /custom_components/hacs/
 

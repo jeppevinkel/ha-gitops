@@ -412,8 +412,81 @@ copy_template() {
   done
 }
 
+# Files from the config dir that bootstrap would commit. Writes nothing to
+# $CONFIG_DIR, so it works on a read-only mount.
+would_commit() {
+  local tmp args=(--others --exclude-per-directory=.gitignore)
+  [[ -f $CONFIG_DIR/.gitignore ]] || args+=("--exclude-from=$TEMPLATE_DIR/gitignore")
+  tmp=$(mktemp -d)
+  git init -q --bare "$tmp/p.git"
+  (cd "$CONFIG_DIR" && git -c core.quotePath=false --git-dir="$tmp/p.git" --work-tree=. ls-files "${args[@]}")
+  rm -rf "$tmp"
+}
+
+# Files bootstrap would create in the config dir.
+bootstrap_additions() {
+  local f
+  while read -r f; do
+    f=${f#./}
+    [[ $f == gitignore ]] && f=.gitignore
+    [[ -e $CONFIG_DIR/$f ]] || echo "$f"
+  done < <(cd "$TEMPLATE_DIR" && find . -type f | sort)
+  [[ -e $CONFIG_DIR/.sops.yaml ]] || echo .sops.yaml
+  [[ -f $CONFIG_DIR/$SECRETS && ! -e $CONFIG_DIR/$SECRETS_ENC ]] && echo "$SECRETS_ENC"
+  return 0
+}
+
+SECRETS_HINT="Move them to $SECRETS (use !secret) in files Home Assistant reads, use \${ENV_VAR} or similar in files other programs read (e.g. go2rtc.yaml), or append '# gitops:allow'."
+
+cmd_preview() {
+  local files additions hits
+  mapfile -t files < <(would_commit)
+  mapfile -t additions < <(bootstrap_additions)
+  if [[ -f $CONFIG_DIR/.gitignore ]]; then
+    echo "Using $CONFIG_DIR/.gitignore"
+  else
+    echo "Using the template .gitignore (create $CONFIG_DIR/.gitignore to customise it)"
+  fi
+  echo
+  echo "Files from $CONFIG_DIR that bootstrap would commit (${#files[@]}):"
+  ((${#files[@]})) && printf '  %s\n' "${files[@]}"
+  if ((${#additions[@]})); then
+    echo
+    echo "Files bootstrap would create and commit:"
+    printf '  %s\n' "${additions[@]}"
+  fi
+  [[ -f $CONFIG_DIR/$SECRETS ]] && echo "  ($SECRETS stays out of git; only its encrypted copy is committed)"
+  echo
+  hits=$(scan_plaintext_secrets "${files[@]}")
+  if [[ -n $hits ]]; then
+    echo "Possible plaintext secrets, bootstrap would refuse:"
+    echo "$hits"
+    echo "$SECRETS_HINT"
+    return 1
+  fi
+  echo "No plaintext secrets found."
+}
+
+bootstrap_write() {
+  git init -q -b "$GIT_BRANCH" "$CONFIG_DIR"
+  mkdir -p "$STATE_DIR"
+  g remote add origin "$GIT_REMOTE"
+  copy_template
+  write_sops_config
+  if [[ -f $CONFIG_DIR/$SECRETS && ! -e $CONFIG_DIR/$SECRETS_ENC ]]; then
+    secrets_encrypt
+  fi
+  g add -A
+  echo "Files that will be committed:"
+  g diff --cached --name-only | sed 's/^/  /'
+  g commit -q -m "Import Home Assistant configuration"
+  g push -q -u origin "$GIT_BRANCH"
+}
+
+# All checks run before anything is written. If a later step fails (e.g. the
+# push is rejected), everything bootstrap created is removed again.
 cmd_bootstrap() {
-  local force=0
+  local force=0 hits p rc
   [[ ${1:-} == --force ]] && force=1
   [[ -n $GIT_REMOTE ]] || die "GIT_REMOTE is not set"
   [[ -d $CONFIG_DIR/.git ]] && die "$CONFIG_DIR is already a git repository"
@@ -421,28 +494,28 @@ cmd_bootstrap() {
   if git ls-remote --exit-code --heads "$GIT_REMOTE" "$GIT_BRANCH" > /dev/null 2>&1; then
     die "branch $GIT_BRANCH already exists on $GIT_REMOTE; use 'ha-gitops restore' to deploy an existing repo"
   fi
-
-  git init -q -b "$GIT_BRANCH" "$CONFIG_DIR"
-  mkdir -p "$STATE_DIR"
-  g remote add origin "$GIT_REMOTE"
-  copy_template
-  write_sops_config
-  if [[ -f $CONFIG_DIR/$SECRETS ]]; then
-    secrets_encrypt
-  fi
-  g add -A
-  local hits
-  mapfile -t staged < <(g diff --cached --name-only)
-  hits=$(scan_plaintext_secrets "${staged[@]}")
+  git ls-remote "$GIT_REMOTE" > /dev/null || die "cannot reach $GIT_REMOTE. Nothing was changed."
+  mapfile -t files < <(would_commit)
+  hits=$(scan_plaintext_secrets "${files[@]}")
   if [[ -n $hits ]] && ((!force)); then
     echo "$hits"
-    rm -rf "$CONFIG_DIR/.git"
-    die "the lines above look like plaintext secrets. Move them to secrets.yaml (use !secret) in files Home Assistant reads, use \${ENV_VAR} or similar in files other programs read (e.g. go2rtc.yaml), or append '# gitops:allow', then re-run. (--force skips this check)"
+    die "the lines above look like plaintext secrets. $SECRETS_HINT Then re-run. Nothing was changed. (--force skips this check)"
   fi
-  echo "Files that will be committed:"
-  g diff --cached --name-only | sed 's/^/  /'
-  g commit -q -m "Import Home Assistant configuration"
-  g push -q -u origin "$GIT_BRANCH"
+
+  # top-level paths that don't exist yet, removed again if bootstrap fails
+  local created=(.git)
+  for p in $(bootstrap_additions | cut -d/ -f1 | sort -u); do
+    [[ -e $CONFIG_DIR/$p ]] || created+=("$p")
+  done
+
+  set +e
+  (set -e; bootstrap_write)
+  rc=$?
+  set -e
+  if ((rc != 0)); then
+    for p in "${created[@]}"; do rm -rf "${CONFIG_DIR:?}/$p"; done
+    die "bootstrap failed (see above). Removed what it had created ($(tr ' ' ',' <<< "${created[*]}")); $CONFIG_DIR is unchanged."
+  fi
   log "bootstrap complete, pushed to $GIT_REMOTE ($GIT_BRANCH)"
 }
 
@@ -485,6 +558,8 @@ usage: ha-gitops <command>
   run               sync every \$SYNC_INTERVAL seconds (default)
   sync              run a single sync cycle
   keygen            create the age key + SSH deploy key in $GITOPS_DIR and print public keys
+  preview           show what bootstrap would commit and check for plaintext secrets
+                    (read-only: safe with the config dir mounted :ro)
   bootstrap         turn the existing config dir into a repo and push it (empty remote)
   restore           check out an existing repo into the config dir (new/rebuilt host)
   encrypt-secrets   secrets.yaml -> secrets.sops.yaml
@@ -508,6 +583,7 @@ case ${1:-run} in
   check) if check_config; then echo valid; else echo "invalid: ${CHECK_ERRORS:-check failed}"; exit 1; fi ;;
   status) cmd_status ;;
   scan) shift; cmd_scan "$@" ;;
+  preview) cmd_preview ;;
   -h | --help | help) usage ;;
   *) usage; exit 1 ;;
 esac
