@@ -117,13 +117,23 @@ On the Docker host, next to your compose file:
    Check with `docker compose run --rm ha-gitops scan`. If you skip this, bootstrap lists
    the suspicious lines and refuses to commit.
 
-6. **Import and push**:
+6. **Preview**, which is read-only. Add `:ro` to the `/config` mount (or use `docker run`)
+   if you want that guaranteed:
+   ```sh
+   docker compose run --rm ha-gitops preview
+   ```
+   This lists every file that would be committed and runs the plaintext-secret check.
+   To change what's included, create `/config/.gitignore` first (start from the
+   template, `/usr/share/ha-gitops/template/gitignore` in the image) and preview again.
+
+7. **Import and push**:
    ```sh
    docker compose run --rm ha-gitops bootstrap
    ```
-   This prints the list of committed files. Check that it looks right.
+   All checks run before anything is written. If a later step fails (e.g. the deploy key
+   has no write access), bootstrap removes everything it created, so `/config` is unchanged.
 
-7. **Start the sidecar**:
+8. **Start the sidecar**:
    ```sh
    docker compose up -d ha-gitops
    docker compose logs -f ha-gitops
@@ -207,7 +217,9 @@ docker compose restart homeassistant
   integration, HA's config check only prints a *warning* and passes, so CI doesn't
   validate that integration's YAML (a misspelled integration name also just warns).
   To have CI check it, and to make the repo complete for a restore, version the
-  integration: un-comment the `custom_components` lines in `.gitignore`. Marketplace
+  integration: un-comment the `custom_components` lines in `.gitignore`, either for
+  all integrations or only selected ones. Selecting is usually better, because some
+  integrations ship thousands of files (e.g. `tuya_local` is ~13 MB). Marketplace
   installs and updates on the host are then auto-committed like any other change.
   Themes and `custom_templates` installed from the Marketplace are on the allow-list,
   so they are committed by default. Its dashboard plugins (`www/community/`) are not.

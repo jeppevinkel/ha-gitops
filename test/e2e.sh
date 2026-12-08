@@ -52,13 +52,38 @@ step "keygen"
 must sidecar keygen
 expect_in "$out" "age public key"
 
-step "bootstrap refuses plaintext secrets"
+UNTOUCHED='cd /config && for p in .git .gitignore .sops.yaml .github secrets.sops.yaml; do test ! -e $p || { echo "left behind: $p"; exit 1; }; done'
+preview_ro() { docker run --rm -v ha-gitops-test_config:/config:ro -v ha-gitops-test_gitops:/gitops ha-gitops:test preview 2>&1; }
+
+step "preview on a read-only mount lists files and finds the plaintext secret"
+must_fail preview_ro
+expect_in "$out" "  configuration.yaml"
+expect_in "$out" "password: hunter2"
+expect_in "$out" "secrets.sops.yaml"
+grep -qx '  secrets.yaml' <<< "$out" && fail "secrets.yaml listed for commit"
+pass "secrets.yaml not listed for commit"
+sidecar_sh "$UNTOUCHED" && pass "preview changed nothing" || fail "preview changed nothing"
+
+step "bootstrap refuses plaintext secrets and changes nothing"
 must_fail sidecar bootstrap
 expect_in "$out" "password: hunter2"
-sidecar_sh 'test ! -d /config/.git' && pass "no repo left behind" || fail "no repo left behind"
+expect_in "$out" "Nothing was changed"
+sidecar_sh "$UNTOUCHED" && pass "nothing left behind" || fail "nothing left behind"
 
-step "move the password to secrets.yaml and bootstrap"
+step "move the password to secrets.yaml; preview is clean"
 sidecar_sh 'sed -i "s/password: hunter2/password: !secret rest_password/" /config/configuration.yaml && echo "rest_password: hunter2" >> /config/secrets.yaml'
+must preview_ro
+expect_in "$out" "No plaintext secrets found."
+
+step "push rejected by the remote -> bootstrap rolls everything back"
+sidecar_sh 'git init -q --bare -b main /remote/reject.git && printf "#!/bin/sh\necho rejected by test hook >&2\nexit 1\n" > /remote/reject.git/hooks/pre-receive && chmod +x /remote/reject.git/hooks/pre-receive'
+out=$($DC run --rm -T -e GIT_REMOTE=/remote/reject.git ha-gitops bootstrap 2>&1) && { echo "$out"; fail "bootstrap should fail on rejected push"; }
+echo "$out"
+expect_in "$out" "rejected by test hook"
+expect_in "$out" "is unchanged"
+sidecar_sh "$UNTOUCHED" && pass "rolled back completely" || fail "rolled back completely"
+
+step "bootstrap"
 must sidecar bootstrap
 expect_in "$out" "bootstrap complete"
 $DC run --rm -T workstation 'git clone -q /remote/config.git repo' > /dev/null 2>&1
