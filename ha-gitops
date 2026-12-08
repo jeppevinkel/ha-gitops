@@ -169,9 +169,10 @@ scan_plaintext_secrets() { # scan_plaintext_secrets <file>...  -> prints suspici
     [[ -f $CONFIG_DIR/$f ]] && files+=("$f")
   done
   ((${#files[@]})) || return 0
-  # secret-looking keys with a literal value (not !secret, a template or empty)
+  # secret-looking keys with a literal value (not !secret, a template, an
+  # environment reference like ${VAR} as used by e.g. go2rtc, or empty)
   local key_re='^[[:space:]]*(-[[:space:]]*)?"?([a-z_]*_)?(password|passwd|api_?key|token|client_secret|secret|private_key|psk)"?[[:space:]]*:[[:space:]]*[^[:space:]#!]'
-  local key_skip=':[[:space:]]*"?\{\{|:[[:space:]]*("|'"'"')?("|'"'"')?[[:space:]]*$'
+  local key_skip=':[[:space:]]*"?\{\{|:[[:space:]]*("|'"'"')?\$\{[A-Za-z_][A-Za-z0-9_]*(:[^}]*)?\}("|'"'"')?[[:space:]]*(#.*)?$|:[[:space:]]*("|'"'"')?("|'"'"')?[[:space:]]*$'
   # credentials embedded in a URL, whatever the key: scheme://user:password@host
   local url_re='[a-z][a-z0-9+.-]*://[^/[:space:]:@]+:[^/[:space:]@]+@'
   (
@@ -191,7 +192,8 @@ cmd_scan() {
   hits=$(scan_plaintext_secrets "${files[@]}")
   if [[ -n $hits ]]; then
     echo "$hits"
-    echo "These lines look like plaintext secrets. Move them to $SECRETS (use !secret) or append '# gitops:allow'." >&2
+    echo "These lines look like plaintext secrets. In files Home Assistant reads, move them to $SECRETS and use !secret." >&2
+    echo "Files read by other programs (e.g. go2rtc.yaml) need that program's own mechanism, such as \${ENV_VAR}. Append '# gitops:allow' to silence a false positive." >&2
     return 1
   fi
   echo "no plaintext secrets found in ${#files[@]} file(s)"
@@ -211,7 +213,7 @@ commit_local_changes() {
     g reset -q
     log "refusing to commit, possible plaintext secrets:"$'\n'"$hits"
     notify "ha-gitops: local changes NOT committed" \
-      "These lines look like plaintext secrets. Move them to secrets.yaml and use \`!secret\`, or append \`# gitops:allow\` to the line:"$'\n\n```\n'"$hits"$'\n```'
+      "These lines look like plaintext secrets. In files Home Assistant reads, move them to secrets.yaml and use \`!secret\`. Files read by other programs (e.g. go2rtc.yaml) need that program's own mechanism, such as \`\${ENV_VAR}\`. Append \`# gitops:allow\` to silence a false positive:"$'\n\n```\n'"$hits"$'\n```'
     return 1
   fi
   g commit -q -m "Update from Home Assistant: $(tr '\n' ' ' <<< "$files" | sed 's/ $//')" \
@@ -435,7 +437,7 @@ cmd_bootstrap() {
   if [[ -n $hits ]] && ((!force)); then
     echo "$hits"
     rm -rf "$CONFIG_DIR/.git"
-    die "the lines above look like plaintext secrets. Move them to secrets.yaml (use !secret) or append '# gitops:allow', then re-run. (--force skips this check)"
+    die "the lines above look like plaintext secrets. Move them to secrets.yaml (use !secret) in files Home Assistant reads, use \${ENV_VAR} or similar in files other programs read (e.g. go2rtc.yaml), or append '# gitops:allow', then re-run. (--force skips this check)"
   fi
   echo "Files that will be committed:"
   g diff --cached --name-only | sed 's/^/  /'

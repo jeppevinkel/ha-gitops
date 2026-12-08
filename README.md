@@ -107,6 +107,13 @@ On the Docker host, next to your compose file:
    # secrets.yaml
    google_service_account: {"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\n...", ...}
    ```
+   `!secret` only works in files Home Assistant itself loads. Config files of *other*
+   programs that live in `/config` need that program's own mechanism. For example,
+   `go2rtc.yaml` is read by go2rtc, which supports `password: ${GO2RTC_PASSWORD}`
+   (from that process's environment). There, `!secret x` would silently become the
+   literal password `x`. Alternatively, keep such a file out of git by adding
+   `/go2rtc.yaml` to `.gitignore`.
+
    Check with `docker compose run --rm ha-gitops scan`. If you skip this, bootstrap lists
    the suspicious lines and refuses to commit.
 

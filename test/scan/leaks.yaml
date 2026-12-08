@@ -9,3 +9,4 @@ mqtt_thing:
 # db_url: mysql://root:hunter2@localhost/ha
 rest:
   - resource: http://user:p%40ss@192.168.1.10:8080/status
+  password: prefix-${VAR}-literal
