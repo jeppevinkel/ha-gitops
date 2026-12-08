@@ -1,0 +1,11 @@
+recorder:
+  db_url: mysql://xxxxxx:yyyyy@127.0.0.1/ha_db?charset=utf8
+camera:
+  - still_image_url: "https://admin:s3cret@camera.local/snapshot.jpg"
+mqtt_thing:
+  password: hunter2
+  - api_key: abc123
+  access_token: 'abcdef'
+# db_url: mysql://root:hunter2@localhost/ha
+rest:
+  - resource: http://user:p%40ss@192.168.1.10:8080/status

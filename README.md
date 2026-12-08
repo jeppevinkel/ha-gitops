@@ -37,8 +37,10 @@ repository and runs next to your existing `homeassistant` container:
   to YAML by HA. The sidecar commits and pushes them (`Update from Home Assistant: automations.yaml`).
   Edits to `secrets.yaml` on the host are re-encrypted and pushed the same way.
 * **Leak guard**: commits (bootstrap and auto-commits) are refused if a line looks like a
-  plaintext secret (`password: hunter2`, `api_key: ...`). Use `!secret`, or add
-  `# gitops:allow` to a line that is a false positive.
+  plaintext secret: secret-looking keys (`password: hunter2`, `api_key: ...`) or
+  credentials inside a URL (`db_url: mysql://user:pass@host/db`). Use `!secret`, or add
+  `# gitops:allow` to a line that is a false positive. Run `ha-gitops scan` to check
+  your config before bootstrapping.
 * **CI**: the repo gets a GitHub Actions workflow that runs `check_config` with
   the same HA version as the host (`.HA_VERSION`), using typed dummy secrets.
 
@@ -88,7 +90,16 @@ On the Docker host, next to your compose file:
    # secrets.yaml
    mqtt_password: hunter2
    ```
-   If you skip this, bootstrap lists the suspicious lines and refuses to commit.
+   `!secret` always replaces the *whole* value, so values with embedded credentials
+   move completely:
+   ```yaml
+   recorder:
+     db_url: !secret recorder_db_url
+   # secrets.yaml
+   recorder_db_url: "mysql://user:pass@127.0.0.1/ha_db?charset=utf8mb4"
+   ```
+   Check with `docker compose run --rm ha-gitops scan`. If you skip this, bootstrap lists
+   the suspicious lines and refuses to commit.
 
 6. **Import and push**:
    ```sh
@@ -131,7 +142,7 @@ You need an age key that can decrypt the file. Either:
 | Plaintext secret appears in a host-side change | Not committed, notification in HA |
 
 Useful commands (`docker compose exec ha-gitops ha-gitops <cmd>`): `sync`,
-`status`, `check`, `reset-to-remote`, `encrypt-secrets`, `decrypt-secrets`.
+`status`, `check`, `scan`, `reset-to-remote`, `encrypt-secrets`, `decrypt-secrets`.
 
 ### Rebuilding the host / disaster recovery
 
@@ -196,4 +207,5 @@ Every image is only published after the end-to-end tests pass in CI.
 ```sh
 test/e2e.sh        # real HA 2026.12.0 + sidecar + local git remote, ~2 min
 test/ci-check.sh   # the GitHub workflow's check against valid/invalid configs
+test/scan-check.sh # plaintext-secret scanner against known leaks / clean lines
 ```
