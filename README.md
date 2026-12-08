@@ -37,8 +37,10 @@ repository and runs next to your existing `homeassistant` container:
   to YAML by HA. The sidecar commits and pushes them (`Update from Home Assistant: automations.yaml`).
   Edits to `secrets.yaml` on the host are re-encrypted and pushed the same way.
 * **Leak guard**: commits (bootstrap and auto-commits) are refused if a line looks like a
-  plaintext secret (`password: hunter2`, `api_key: ...`). Use `!secret`, or add
-  `# gitops:allow` to a line that is a false positive.
+  plaintext secret: secret-looking keys (`password: hunter2`, `api_key: ...`) or
+  credentials inside a URL (`db_url: mysql://user:pass@host/db`). Use `!secret`, or add
+  `# gitops:allow` to a line that is a false positive. Run `ha-gitops scan` to check
+  your config before bootstrapping.
 * **CI**: the repo gets a GitHub Actions workflow that runs `check_config` with
   the same HA version as the host (`.HA_VERSION`), using typed dummy secrets.
 
@@ -88,7 +90,25 @@ On the Docker host, next to your compose file:
    # secrets.yaml
    mqtt_password: hunter2
    ```
-   If you skip this, bootstrap lists the suspicious lines and refuses to commit.
+   `!secret` always replaces the *whole* value, so values with embedded credentials
+   move completely:
+   ```yaml
+   recorder:
+     db_url: !secret recorder_db_url
+   # secrets.yaml
+   recorder_db_url: "mysql://user:pass@127.0.0.1/ha_db?charset=utf8mb4"
+   ```
+   Secret *files* pulled in with `!include` (e.g. a Google Assistant service account
+   JSON) are not committed, because only YAML is on the allow-list. Paste their content into
+   `secrets.yaml` as a value instead (JSON is valid YAML), and sops encrypts every field:
+   ```yaml
+   google_assistant:
+     service_account: !secret google_service_account
+   # secrets.yaml
+   google_service_account: {"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\n...", ...}
+   ```
+   Check with `docker compose run --rm ha-gitops scan`. If you skip this, bootstrap lists
+   the suspicious lines and refuses to commit.
 
 6. **Import and push**:
    ```sh
@@ -131,7 +151,7 @@ You need an age key that can decrypt the file. Either:
 | Plaintext secret appears in a host-side change | Not committed, notification in HA |
 
 Useful commands (`docker compose exec ha-gitops ha-gitops <cmd>`): `sync`,
-`status`, `check`, `reset-to-remote`, `encrypt-secrets`, `decrypt-secrets`.
+`status`, `check`, `scan`, `reset-to-remote`, `encrypt-secrets`, `decrypt-secrets`.
 
 ### Rebuilding the host / disaster recovery
 
@@ -175,9 +195,15 @@ docker compose restart homeassistant
   in the commit message.
 * The CI check uses dummy secret values. If an option needs e.g. a valid URL,
   put an override in `.github/ci-secrets.yaml` (plain dummy values, committed).
-* Custom integrations are not in git by default (HACS reinstalls them). CI will
-  report them as missing. Un-comment the `custom_components` lines in `.gitignore`
-  if you want them versioned.
+* Custom integrations are not in git by default (reinstall them from the Marketplace,
+  or legacy HACS on older HA versions). For a missing
+  integration, HA's config check only prints a *warning* and passes, so CI doesn't
+  validate that integration's YAML (a misspelled integration name also just warns).
+  To have CI check it, and to make the repo complete for a restore, version the
+  integration: un-comment the `custom_components` lines in `.gitignore`. Marketplace
+  installs and updates on the host are then auto-committed like any other change.
+  Themes and `custom_templates` installed from the Marketplace are on the allow-list,
+  so they are committed by default. Its dashboard plugins (`www/community/`) are not.
 * The `ha-gitops-data/` directory contains the only keys to your secrets. Keep it out
   of any repo and back it up separately.
 
@@ -196,4 +222,5 @@ Every image is only published after the end-to-end tests pass in CI.
 ```sh
 test/e2e.sh        # real HA 2026.12.0 + sidecar + local git remote, ~2 min
 test/ci-check.sh   # the GitHub workflow's check against valid/invalid configs
+test/scan-check.sh # plaintext-secret scanner against known leaks / clean lines
 ```

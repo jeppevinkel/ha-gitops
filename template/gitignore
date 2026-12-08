@@ -28,9 +28,10 @@
 !/templates/
 !/themes/
 !/www/
-# HACS-managed frontend resources (reinstalled by HACS)
+# Dashboard plugins installed by the Marketplace (or legacy HACS); reinstalled from there.
+# Themes and custom_templates it installs are allowed above and get committed.
 /www/community/
-# Uncomment to also version custom integrations (otherwise reinstall via HACS):
+# Uncomment to also version custom integrations (otherwise reinstall them from the Marketplace):
 # !/custom_components/
 # /custom_components/hacs/
 

@@ -169,9 +169,32 @@ scan_plaintext_secrets() { # scan_plaintext_secrets <file>...  -> prints suspici
     [[ -f $CONFIG_DIR/$f ]] && files+=("$f")
   done
   ((${#files[@]})) || return 0
-  (cd "$CONFIG_DIR" && grep -nHIEi \
-    '^[[:space:]]*(-[[:space:]]*)?"?([a-z_]*_)?(password|passwd|api_?key|token|client_secret|secret|private_key|psk)"?[[:space:]]*:[[:space:]]*[^[:space:]#!]' \
-    "${files[@]}") | grep -vE 'gitops:allow|:[[:space:]]*"?\{\{|:[[:space:]]*("|'"'"')?("|'"'"')?[[:space:]]*$' || true
+  # secret-looking keys with a literal value (not !secret, a template or empty)
+  local key_re='^[[:space:]]*(-[[:space:]]*)?"?([a-z_]*_)?(password|passwd|api_?key|token|client_secret|secret|private_key|psk)"?[[:space:]]*:[[:space:]]*[^[:space:]#!]'
+  local key_skip=':[[:space:]]*"?\{\{|:[[:space:]]*("|'"'"')?("|'"'"')?[[:space:]]*$'
+  # credentials embedded in a URL, whatever the key: scheme://user:password@host
+  local url_re='[a-z][a-z0-9+.-]*://[^/[:space:]:@]+:[^/[:space:]@]+@'
+  (
+    cd "$CONFIG_DIR"
+    { grep -nHIEi "$key_re" "${files[@]}" | grep -vE "$key_skip"; } || true
+    grep -nHIEi "$url_re" "${files[@]}" || true
+  ) | grep -v 'gitops:allow' | sort -t: -k1,1 -k2,2n -u || true
+}
+
+# ha-gitops scan [file...]: check files (default: all YAML in the config dir)
+cmd_scan() {
+  local files=("$@") hits
+  if ((${#files[@]} == 0)); then
+    mapfile -t files < <(cd "$CONFIG_DIR" && find . \( -path './.*' -o -path ./custom_components \) -prune -o \
+      -type f \( -name '*.yaml' -o -name '*.yml' \) -print | sed 's|^\./||' | sort)
+  fi
+  hits=$(scan_plaintext_secrets "${files[@]}")
+  if [[ -n $hits ]]; then
+    echo "$hits"
+    echo "These lines look like plaintext secrets. Move them to $SECRETS (use !secret) or append '# gitops:allow'." >&2
+    return 1
+  fi
+  echo "no plaintext secrets found in ${#files[@]} file(s)"
 }
 
 # --------------------------------------------------------------------------
@@ -466,6 +489,7 @@ usage: ha-gitops <command>
   decrypt-secrets   secrets.sops.yaml -> secrets.yaml
   reset-to-remote   discard local changes on the host and apply the remote branch
   check             ask Home Assistant to validate the current config
+  scan [file...]    look for plaintext secrets (default: all YAML in the config dir)
   status            show repo status
 EOF
 }
@@ -481,6 +505,7 @@ case ${1:-run} in
   reset-to-remote) cmd_reset_to_remote ;;
   check) if check_config; then echo valid; else echo "invalid: ${CHECK_ERRORS:-check failed}"; exit 1; fi ;;
   status) cmd_status ;;
+  scan) shift; cmd_scan "$@" ;;
   -h | --help | help) usage ;;
   *) usage; exit 1 ;;
 esac

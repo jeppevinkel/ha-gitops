@@ -26,6 +26,8 @@ jobs:
           HA_PUBLIC: http://localhost:18123
       - name: CI template check
         run: test/ci-check.sh
+      - name: Secret scanner check
+        run: test/scan-check.sh
 
   publish:
     needs: test
