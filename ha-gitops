@@ -38,6 +38,7 @@ SECRETS_ENC=secrets.sops.yaml
 STATE_DIR=$CONFIG_DIR/.git/ha-gitops
 NOTIFICATION_ID=ha_gitops
 
+USER_SSH_COMMAND=${GIT_SSH_COMMAND:-}
 if [[ -z ${GIT_SSH_COMMAND:-} && -f $SSH_KEY ]]; then
   export GIT_SSH_COMMAND="ssh -i $SSH_KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$GITOPS_DIR/known_hosts -o StrictHostKeyChecking=accept-new"
 fi
@@ -239,11 +240,33 @@ apply_changes() { # apply_changes <old-rev> <remote-rev>
   fi
 }
 
+# Files in $GITOPS_DIR can be missing temporarily, e.g. when it lives on a disk
+# that is mounted after the container starts. Wait for them instead of failing
+# (or rejecting incoming commits because secrets can't be decrypted).
+missing_files() {
+  local remote_url
+  [[ -n $HA_TOKEN ]] || echo "$HA_TOKEN_FILE"
+  if [[ -f $CONFIG_DIR/$SECRETS_ENC && -z ${SOPS_AGE_KEY:-} && ! -f $SOPS_AGE_KEY_FILE ]]; then
+    echo "$SOPS_AGE_KEY_FILE"
+  fi
+  remote_url=$(g remote get-url origin 2> /dev/null || true)
+  if [[ -z $USER_SSH_COMMAND && $remote_url =~ ^(ssh://|[^/:]+@[^/:]+:) && ! -f $SSH_KEY ]]; then
+    echo "$SSH_KEY"
+  fi
+}
+
 cmd_sync() {
   [[ -d $CONFIG_DIR/.git ]] || die "$CONFIG_DIR is not a git repository yet, run 'ha-gitops bootstrap' or 'ha-gitops restore'"
   mkdir -p "$STATE_DIR"
   exec 9> "$STATE_DIR/lock"
   flock -n 9 || { log "another sync is running"; return 0; }
+
+  local missing
+  missing=$(missing_files)
+  if [[ -n $missing ]]; then
+    log "waiting for $(tr '\n' ' ' <<< "$missing")(is the $GITOPS_DIR volume mounted?), skipping"
+    return 0
+  fi
 
   # Never touch files we can't validate.
   if ! ha_api GET /api/ > /dev/null 2>&1; then

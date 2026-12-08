@@ -55,7 +55,7 @@ expect_in "$out" "age public key"
 step "bootstrap refuses plaintext secrets"
 must_fail sidecar bootstrap
 expect_in "$out" "password: hunter2"
-sidecar_sh 'test ! -d /config/.git' && pass "no repo left behind"
+sidecar_sh 'test ! -d /config/.git' && pass "no repo left behind" || fail "no repo left behind"
 
 step "move the password to secrets.yaml and bootstrap"
 sidecar_sh 'sed -i "s/password: hunter2/password: !secret rest_password/" /config/configuration.yaml && echo "rest_password: hunter2" >> /config/secrets.yaml'
@@ -103,7 +103,7 @@ step "fix pushed -> host catches up (content equals what it already runs, so no 
 ws 'git revert --no-edit HEAD >/dev/null && git push -q'
 must sidecar sync
 expect_in "$out" "no changes that affect Home Assistant"
-sidecar_sh 'cd /config && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" && test ! -f .git/ha-gitops/bad_rev' && pass "host in sync, rejection cleared"
+sidecar_sh 'cd /config && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" && test ! -f .git/ha-gitops/bad_rev' && pass "host in sync, rejection cleared" || fail "host in sync, rejection cleared"
 
 step "automation created in the UI -> committed and pushed"
 api -X POST "$HA_PUBLIC/api/config/automation/config/from_ui" \
@@ -125,7 +125,7 @@ step "plaintext secret added on the host is not auto-committed"
 sidecar_sh 'mkdir -p /config/packages && printf "x:\n  api_key: abc123\n" > /config/packages/leak.yaml'
 must_fail sidecar sync
 expect_in "$out" "possible plaintext secrets"
-ws 'test ! -e packages/leak.yaml' && pass "leak not pushed"
+ws 'test ! -e packages/leak.yaml' && pass "leak not pushed" || fail "leak not pushed"
 sidecar_sh 'rm -r /config/packages'
 
 step "conflicting edits on host and remote -> conflict branch"
@@ -139,7 +139,7 @@ ws 'git fetch -q origin && { git merge -q origin/ha-gitops/conflict 2>/dev/null 
     git checkout --theirs automations.yaml && git add automations.yaml && git commit -qm "Merge host changes" && git push -q'
 must sidecar sync
 expect_name automation.test_from_git "Renamed in UI"
-sidecar_sh 'cd /config && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"' && pass "host in sync after merge"
+sidecar_sh 'cd /config && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"' && pass "host in sync after merge" || fail "host in sync after merge"
 
 step "configuration.yaml change -> restart"
 ws 'printf "input_boolean:\n  from_git:\n    name: From git\n" >> configuration.yaml && git commit -qam "Add input_boolean" && git push -q'
@@ -147,6 +147,16 @@ must sidecar sync
 expect_in "$out" "restarting Home Assistant"
 sleep 10
 expect_state input_boolean.from_git off 180
+
+step "missing /gitops files (late-mounted disk) -> wait, don't reject"
+ws 'sops set secrets.sops.yaml "[\"echo_value\"]" "\"hello-v4\"" && git commit -qam "Rotate echo secret again" && git push -q'
+sidecar_sh 'mv /gitops/age.key /gitops/age.key.away'
+must sidecar sync
+expect_in "$out" "waiting for /gitops/age.key"
+sidecar_sh 'cd /config && test "$(git rev-parse HEAD)" != "$(git ls-remote origin main | cut -f1)" && test ! -f .git/ha-gitops/bad_rev' && pass "commit not applied and not rejected" || fail "commit not applied and not rejected"
+sidecar_sh 'mv /gitops/age.key.away /gitops/age.key'
+must sidecar sync
+expect_state sensor.secret_echo hello-v4
 
 step "background loop picks up a push by itself"
 $DC up -d ha-gitops
@@ -160,7 +170,7 @@ out=$($DC run --rm -T -e CONFIG_DIR=/restore -v ha-gitops-test-restore:/restore 
 echo "$out"
 r=$($DC run --rm -T --entrypoint sh -v ha-gitops-test-restore:/restore ha-gitops -c 'ls -A /restore; grep echo_value /restore/secrets.yaml')
 expect_in "$r" "configuration.yaml"
-expect_in "$r" "echo_value: hello-v3"
+expect_in "$r" "echo_value: hello-v4"
 
 echo
 echo "ALL TESTS PASSED"
