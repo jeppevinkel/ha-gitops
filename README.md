@@ -195,12 +195,15 @@ docker compose restart homeassistant
   in the commit message.
 * The CI check uses dummy secret values. If an option needs e.g. a valid URL,
   put an override in `.github/ci-secrets.yaml` (plain dummy values, committed).
-* Custom integrations are not in git by default (HACS reinstalls them). For a missing
+* Custom integrations are not in git by default (reinstall them from the Marketplace,
+  or legacy HACS on older HA versions). For a missing
   integration, HA's config check only prints a *warning* and passes, so CI doesn't
   validate that integration's YAML (a misspelled integration name also just warns).
   To have CI check it, and to make the repo complete for a restore, version the
-  integration: un-comment the `custom_components` lines in `.gitignore`. HACS
-  updates on the host are then auto-committed like any other change.
+  integration: un-comment the `custom_components` lines in `.gitignore`. Marketplace
+  installs and updates on the host are then auto-committed like any other change.
+  Themes and `custom_templates` installed from the Marketplace are on the allow-list,
+  so they are committed by default. Its dashboard plugins (`www/community/`) are not.
 * The `ha-gitops-data/` directory contains the only keys to your secrets. Keep it out
   of any repo and back it up separately.
 
