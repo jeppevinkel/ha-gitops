@@ -11,7 +11,7 @@ services:
 
   ha-gitops:
     restart: always
-    image: ghcr.io/jeppevinkel/ha-gitops:0.1
+    image: ghcr.io/jeppevinkel/ha-gitops:0.1.4 # pin the full version; Dependabot/Renovate can bump it
     network_mode: host # reaches HA at 127.0.0.1:8123
     volumes:
       - hass-config:/config # same volume as Home Assistant

@@ -233,7 +233,8 @@ docker compose restart homeassistant
 | `0.1.0`, `0.1`, `0`, `latest` | git tags `v*` (releases) |
 | `main`, `sha-<commit>` | every push to `main` |
 
-Pin a minor version (e.g. `:0.1`) in your stack. To release, push a tag like `v0.1.1`.
+Pin the full version (e.g. `:0.1.4`) in your stack and let Dependabot or Renovate propose
+updates. Floating tags like `:0.1` hide updates from them. To release, push a tag like `v0.1.5`.
 Every image is only published after the end-to-end tests pass in CI.
 
 ## Testing
