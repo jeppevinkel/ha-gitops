@@ -177,6 +177,29 @@ expect_in "$out" "restarting Home Assistant"
 sleep 10
 expect_state input_boolean.from_git off 180
 
+step "a warning that already exists on the host doesn't block unrelated commits"
+sidecar_sh 'printf "not_installed_integration:\n" >> /config/configuration.yaml'
+must sidecar sync
+expect_in "$out" "committed local changes: configuration.yaml"
+ws 'sed -i "s/alias: Renamed in UI/alias: Renamed again/" automations.yaml && git commit -qam "Rename automation again" && git push -q'
+must sidecar sync
+expect_in "$out" "reload_all"
+expect_name automation.test_from_git "Renamed again"
+
+step "invalid integration option (HA only warns) is rejected"
+ws 'printf "logger:\n  defualt: info\n" >> configuration.yaml && git commit -qam "Typo in logger option" && git push -q'
+must_fail sidecar sync
+expect_in "$out" "defualt"
+sidecar_sh 'grep -q defualt /config/configuration.yaml' && fail "typo left on host"
+pass "host rolled back"
+
+step "fix both -> applied"
+ws 'sed -i "/^logger:/,\$d; /^not_installed_integration:/d" configuration.yaml && git commit -qam "Remove typo and unknown integration" && git push -q'
+must sidecar sync
+expect_in "$out" "restarting Home Assistant"
+sleep 10
+expect_state input_boolean.from_git off 180
+
 step "missing /gitops files (late-mounted disk) -> wait, don't reject"
 ws 'sops set secrets.sops.yaml "[\"echo_value\"]" "\"hello-v4\"" && git commit -qam "Rotate echo secret again" && git push -q'
 sidecar_sh 'mv /gitops/age.key /gitops/age.key.away'
