@@ -1,0 +1,32 @@
+name: Check Home Assistant configuration (ha-gitops)
+description: >-
+  Runs Home Assistant's own configuration check on a config repo managed by
+  ha-gitops, with dummy values for the encrypted secrets.
+inputs:
+  ha-version:
+    description: Home Assistant version to check against. Defaults to the version in .HA_VERSION.
+    required: false
+    default: ""
+  config-dir:
+    description: Path of the Home Assistant config in the repository.
+    required: false
+    default: "."
+runs:
+  using: composite
+  steps:
+    - name: Check configuration
+      shell: bash
+      env:
+        INPUT_HA_VERSION: ${{ inputs.ha-version }}
+        INPUT_CONFIG_DIR: ${{ inputs.config-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        config=$(realpath "$INPUT_CONFIG_DIR")
+        version=$INPUT_HA_VERSION
+        [[ -n $version ]] || version=$(tr -d '[:space:]' < "$config/.HA_VERSION" 2>/dev/null || true)
+        version=${version:-stable}
+        echo "Checking against Home Assistant $version"
+        docker run --rm -e GITHUB_ACTIONS -e CONFIG_DIR=/config \
+          -v "$config:/config" -v "$ACTION_PATH:/ha-gitops-check:ro" \
+          --entrypoint python "ghcr.io/home-assistant/home-assistant:$version" \
+          /ha-gitops-check/check.py

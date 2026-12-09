@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # Keeps the actions in .github/workflows up to date, including the
+  # ha-gitops configuration check.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

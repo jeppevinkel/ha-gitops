@@ -29,8 +29,17 @@ jobs:
       - name: Secret scanner check
         run: test/scan-check.sh
 
+  # Runs the check-config action itself, the way config repos use it.
+  check-config-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./check-config
+        with:
+          config-dir: test/ci-fixture
+
   publish:
-    needs: test
+    needs: [test, check-config-action]
     runs-on: ubuntu-latest
     permissions:
       contents: read
