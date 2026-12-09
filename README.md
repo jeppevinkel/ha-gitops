@@ -26,9 +26,11 @@ repository and runs next to your existing `homeassistant` container:
   [age](https://github.com/FiloSottile/age). Keys stay readable, so diffs still
   show *which* secret changed. The host decrypts it automatically.
 * **Safe deploys**: new commits are only applied after Home Assistant's own config
-  check (`POST /api/config/core/check_config`) passes. A failing commit is rolled
-  back on the host, you get a persistent notification in HA, and that commit is
-  not retried. Push a fix and it is picked up.
+  check (`POST /api/config/core/check_config`) passes. That check only *warns*
+  about invalid integration options (HA then doesn't set up the integration), so
+  new warnings also reject a commit. Warnings that were already there before
+  don't block. A rejected commit is rolled back on the host, you get a persistent
+  notification in HA, and that commit is not retried. Push a fix and it is picked up.
 * **Reload vs restart**: most changes go through `homeassistant.reload_all`.
   Changes to `configuration.yaml` or `custom_components/` trigger a restart.
   Commit message tags override this: `[restart]` forces a restart,

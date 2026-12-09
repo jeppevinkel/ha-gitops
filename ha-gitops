@@ -78,25 +78,47 @@ notify() {
   touch "$STATE_DIR/notified" 2> /dev/null || true
 }
 
+# Best effort: if HA is busy (e.g. restarting), try again next cycle.
 notify_clear() {
   [[ -f $STATE_DIR/notified ]] || return 0
-  ha_service persistent_notification dismiss "{\"notification_id\":\"$NOTIFICATION_ID\"}" \
-    && rm -f "$STATE_DIR/notified"
+  if ha_service persistent_notification dismiss "{\"notification_id\":\"$NOTIFICATION_ID\"}" 2> /dev/null; then
+    rm -f "$STATE_DIR/notified"
+  fi
+  return 0
 }
 
 # Returns 0 = valid, 1 = invalid (errors in $CHECK_ERRORS), 2 = check could not run.
+# HA reports invalid integration options only as warnings (the integration then
+# fails to set up), so they are returned in $CHECK_WARNINGS, normalised so that
+# shifted line numbers don't make an existing warning look new.
 check_config() {
   local res
   CHECK_ERRORS=
+  CHECK_WARNINGS=
   if ! res=$(ha_api POST /api/config/core/check_config); then
     log "config check could not run: $res"
     return 2
   fi
+  CHECK_WARNINGS=$(jq -r '.warnings // empty' <<< "$res" | sed -E 's/line [0-9]+/line N/g' | sort -u)
   if [[ $(jq -r .result <<< "$res") == valid ]]; then
     return 0
   fi
   CHECK_ERRORS=$(jq -r '.errors // "unknown error"' <<< "$res")
   return 1
+}
+
+# Like check_config, but also fails on warnings that aren't in $1 (the
+# warnings of the config before the update). Existing warnings don't block
+# deploys; new ones do.
+check_config_against() {
+  local baseline=$1 rc=0 new
+  check_config || rc=$?
+  ((rc == 0)) || return "$rc"
+  new=$(comm -13 <(printf '%s\n' "$baseline" | sed '/^$/d') <(printf '%s\n' "$CHECK_WARNINGS" | sed '/^$/d'))
+  if [[ -n $new ]]; then
+    CHECK_ERRORS="New warnings (Home Assistant would not set up the affected integrations):"$'\n'"$new"
+    return 1
+  fi
 }
 
 # --------------------------------------------------------------------------
@@ -221,8 +243,8 @@ commit_local_changes() {
   log "committed local changes: $(tr '\n' ' ' <<< "$files")"
 }
 
-apply_changes() { # apply_changes <old-rev> <remote-rev>
-  local prev=$1 remote=$2 changed relevant messages rc=0
+apply_changes() { # apply_changes <old-rev> <remote-rev> <warnings before the update>
+  local prev=$1 remote=$2 baseline=${3:-} changed relevant messages rc=0
   changed=$(g diff --name-only "$prev" HEAD)
   log "updated $(g rev-parse --short "$prev") -> $(g rev-parse --short HEAD): $(tr '\n' ' ' <<< "$changed")"
   if ! secrets_decrypt; then
@@ -239,7 +261,7 @@ apply_changes() { # apply_changes <old-rev> <remote-rev>
     return 0
   fi
 
-  check_config || rc=$?
+  check_config_against "$baseline" || rc=$?
   if ((rc != 0)); then
     g reset -q --hard "$prev"
     secrets_decrypt || true
@@ -321,15 +343,21 @@ cmd_sync() {
     : # nothing new upstream
   elif [[ -f $STATE_DIR/bad_rev && $remote == "$(< "$STATE_DIR/bad_rev")" ]]; then
     ok=0 # already rejected this revision; wait for a new push
-  elif ! g rebase -q "$remote" > /dev/null 2>&1; then
-    g rebase --abort > /dev/null 2>&1 || true
-    echo "$remote" > "$STATE_DIR/bad_rev"
-    g push -q -f origin "HEAD:refs/heads/$CONFLICT_BRANCH" || true
-    notify "ha-gitops: merge conflict" \
-      "Changes made on the host conflict with \`$GIT_BRANCH\`. The host's version was pushed to branch \`$CONFLICT_BRANCH\`. Merge it into \`$GIT_BRANCH\` (with a merge commit) and the host will pick it up. Or run \`ha-gitops reset-to-remote\` on the host to discard the host's changes."
-    return 1
   else
-    apply_changes "$prev" "$remote" || return 1
+    # warnings of the current config, so only new ones block the update
+    local baseline rc=0
+    check_config || rc=$?
+    ((rc == 2)) && return 1
+    baseline=$CHECK_WARNINGS
+    if ! g rebase -q "$remote" > /dev/null 2>&1; then
+      g rebase --abort > /dev/null 2>&1 || true
+      echo "$remote" > "$STATE_DIR/bad_rev"
+      g push -q -f origin "HEAD:refs/heads/$CONFLICT_BRANCH" || true
+      notify "ha-gitops: merge conflict" \
+        "Changes made on the host conflict with \`$GIT_BRANCH\`. The host's version was pushed to branch \`$CONFLICT_BRANCH\`. Merge it into \`$GIT_BRANCH\` (with a merge commit) and the host will pick it up. Or run \`ha-gitops reset-to-remote\` on the host to discard the host's changes."
+      return 1
+    fi
+    apply_changes "$prev" "$remote" "$baseline" || return 1
   fi
 
   # 3. outgoing commits
@@ -535,13 +563,16 @@ cmd_restore() {
 cmd_reset_to_remote() {
   mkdir -p "$STATE_DIR"
   g fetch -q origin "$GIT_BRANCH"
-  local prev
+  local prev baseline rc=0
   prev=$(g rev-parse HEAD)
+  check_config || rc=$?
+  ((rc == 2)) && die "cannot reach Home Assistant to check the config"
+  baseline=$CHECK_WARNINGS
   g reset -q --hard "origin/$GIT_BRANCH"
   g clean -q -fd
   rm -f "$STATE_DIR/bad_rev" "$STATE_DIR/secrets.sha256"
   log "reset to origin/$GIT_BRANCH (discarded local changes)"
-  apply_changes "$prev" "$(g rev-parse HEAD)"
+  apply_changes "$prev" "$(g rev-parse HEAD)" "$baseline"
 }
 
 cmd_status() {
@@ -580,7 +611,15 @@ case ${1:-run} in
   encrypt-secrets) mkdir -p "$STATE_DIR"; secrets_encrypt ;;
   decrypt-secrets) mkdir -p "$STATE_DIR"; secrets_decrypt ;;
   reset-to-remote) cmd_reset_to_remote ;;
-  check) if check_config; then echo valid; else echo "invalid: ${CHECK_ERRORS:-check failed}"; exit 1; fi ;;
+  check)
+    if check_config; then
+      echo valid
+      [[ -z $CHECK_WARNINGS ]] || printf 'warnings (the affected integrations are not set up):\n%s\n' "$CHECK_WARNINGS"
+    else
+      echo "invalid: ${CHECK_ERRORS:-check failed}"
+      exit 1
+    fi
+    ;;
   status) cmd_status ;;
   scan) shift; cmd_scan "$@" ;;
   preview) cmd_preview ;;
